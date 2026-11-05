@@ -37,6 +37,7 @@
 #include "policy/feature.h"
 #include "hook/lsm_hook.h"
 #include "util.h"
+#include "compat/jailbreak.h"
 
 static DEFINE_MUTEX(selinux_hide_mutex);
 static bool ksu_selinux_hide_enabled __read_mostly = false;
@@ -95,6 +96,41 @@ static int (*security_validate_transition_fn)(struct selinux_state *state, u32 o
 
 static write_op_fn *context_write, *access_write;
 static write_op_fn orig_context_write, orig_access_write;
+static write_op_fn callthru_context_write, callthru_access_write;
+
+/*
+ * Under RKP the slot keeps pointing at the original, whose entry branches to our
+ * hook, so the original must be called through its stub. Without a stub the entry
+ * is unpatched (not hooked yet, or already restored) and is safe to call directly.
+ */
+static void *ksu_callthru_resolve(void *orig)
+{
+    void *stub = static_branch_unlikely(&ksu_rkp_key) ? ksu_rkp_get_stub(orig) : NULL;
+
+    return stub ?: orig;
+}
+
+/*
+ * A hook can run before its callthru_* pointer is assigned or after it is cleared.
+ * Resolve on demand then, without caching: stub slots are reused after unhook.
+ */
+#define ksu_callthru(cached, orig)                                                                                     \
+    ({                                                                                                                 \
+        typeof(cached) __fn = READ_ONCE(cached);                                                                       \
+        if (unlikely(!__fn))                                                                                           \
+            __fn = (typeof(cached))ksu_callthru_resolve((void *)READ_ONCE(orig));                                      \
+        __fn;                                                                                                          \
+    })
+
+// Under RKP the slot is never rewritten, so look for a live branch site instead
+static bool selinux_slot_hooked(void **slot, void *fn)
+{
+    if (!slot)
+        return false;
+    if (static_branch_unlikely(&ksu_rkp_key))
+        return ksu_rkp_get_stub(*slot) != NULL;
+    return *slot == fn;
+}
 
 // https://cs.android.com/android/_/android/kernel/common/+/e67b79850fcc4eb5816d69d34fd82aeda350aca7
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
@@ -117,11 +153,11 @@ static write_op_fn orig_context_write, orig_access_write;
 #define ksu_task_security_struct cred_security_struct
 #endif
 
-static ssize_t my_write_context(struct file *file, char *buf, size_t size)
+static ssize_t __nocfi my_write_context(struct file *file, char *buf, size_t size)
 {
     // apply to all app uids
     if (likely(current_uid().val < 10000)) {
-        return READ_ONCE(orig_context_write)(file, buf, size);
+        return ksu_callthru(callthru_context_write, orig_context_write)(file, buf, size);
     }
     char *canon = NULL;
     u32 sid = SECSID_NULL, backup_sid = SECSID_NULL, len = 0;
@@ -181,11 +217,11 @@ static int resolve_access_context_sid(const char *scontext, u32 scontext_len, u3
     return rc;
 }
 
-static ssize_t my_write_access(struct file *file, char *buf, size_t size)
+static ssize_t __nocfi my_write_access(struct file *file, char *buf, size_t size)
 {
     // apply to all app uids
     if (likely(current_uid().val < 10000)) {
-        return READ_ONCE(orig_access_write)(file, buf, size);
+        return ksu_callthru(callthru_access_write, orig_access_write)(file, buf, size);
     }
     bool s_from_backup = false, t_from_backup = false;
     char *scon = NULL, *tcon = NULL;
@@ -290,6 +326,7 @@ static u32 ptrace_parent_sid(void)
 }
 
 typedef int (*setprocattr_fn)(const char *name, void *value, size_t size);
+static setprocattr_fn callthru_setprocattr;
 static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
 {
     if (likely(current_uid().val < 10000)) {
@@ -373,12 +410,13 @@ abort_change:
     return error;
 
 call_orig:
-    return ((setprocattr_fn)selinux_setprocattr_hook.original)(name, value, size);
+    return ksu_callthru(callthru_setprocattr, selinux_setprocattr_hook.original)(name, value, size);
 }
 
 static int (*inode_doinit_with_dentry_fn)(struct inode *inode, struct dentry *dentry);
 static struct ksu_lsm_hook selinux_inode_setxattr_hook;
 typedef typeof(((union security_list_options *)0)->inode_setxattr) inode_setxattr_fn;
+static inode_setxattr_fn callthru_inode_setxattr;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 static int __nocfi my_inode_setxattr(struct mnt_idmap *idmap, struct dentry *dentry, const char *name,
@@ -470,11 +508,14 @@ static int __nocfi my_inode_setxattr(struct dentry *dentry, const char *name, co
 
 call_orig:
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    return ((inode_setxattr_fn)selinux_inode_setxattr_hook.original)(idmap, dentry, name, value, size, flags);
+    return ksu_callthru(callthru_inode_setxattr, selinux_inode_setxattr_hook.original)(idmap, dentry, name, value, size,
+                                                                                       flags);
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-    return ((inode_setxattr_fn)selinux_inode_setxattr_hook.original)(mnt_userns, dentry, name, value, size, flags);
+    return ksu_callthru(callthru_inode_setxattr, selinux_inode_setxattr_hook.original)(mnt_userns, dentry, name, value,
+                                                                                       size, flags);
 #else
-    return ((inode_setxattr_fn)selinux_inode_setxattr_hook.original)(dentry, name, value, size, flags);
+    return ksu_callthru(callthru_inode_setxattr, selinux_inode_setxattr_hook.original)(dentry, name, value, size,
+                                                                                       flags);
 #endif
 }
 
@@ -637,7 +678,7 @@ static int security_sidtab_hash_stats_filtered(struct selinux_policy *backup, ch
 typedef typeof(((struct file_operations *)0)->read) sel_read_sidtab_hash_stats_fn;
 static sel_read_sidtab_hash_stats_fn orig_sel_read_sidtab_hash_stats, *sel_read_sidtab_hash_stats_slot;
 
-static ssize_t my_sel_read_sidtab_hash_stats(struct file *filp, char __user *buf, size_t count, loff_t *ppos)
+static ssize_t __nocfi my_sel_read_sidtab_hash_stats(struct file *filp, char __user *buf, size_t count, loff_t *ppos)
 {
     sel_read_sidtab_hash_stats_fn orig_read = READ_ONCE(orig_sel_read_sidtab_hash_stats);
     struct selinux_policy *backup;
@@ -646,6 +687,13 @@ static ssize_t my_sel_read_sidtab_hash_stats(struct file *filp, char __user *buf
 
     if (unlikely(!orig_read))
         return -EINVAL;
+
+    // Under RKP the original's entry branches back here, so go through its stub
+    if (static_branch_unlikely(&ksu_rkp_key)) {
+        void *stub = ksu_rkp_get_stub((void *)orig_read);
+        if (stub)
+            orig_read = (sel_read_sidtab_hash_stats_fn)stub;
+    }
 
     if (likely(current_uid().val < 10000) || !READ_ONCE(ksu_selinux_hide_enabled))
         return orig_read(filp, buf, count, ppos);
@@ -720,9 +768,10 @@ out:
 
 typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
 static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
-static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
+static sel_open_handle_status_fn callthru_sel_open_handle_status;
+static int __nocfi my_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
-    int ret = READ_ONCE(orig_sel_open_handle_status)(inode, filp);
+    int ret = ksu_callthru(callthru_sel_open_handle_status, orig_sel_open_handle_status)(inode, filp);
     if (ret)
         return ret;
 
@@ -742,7 +791,7 @@ static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
 
 static int hook_selinux_write(write_op_fn *slot, write_op_fn *orig, write_op_fn fn)
 {
-    if (*slot == fn)
+    if (selinux_slot_hooked((void **)slot, fn))
         return 0;
 
     bool saved_orig = !READ_ONCE(*orig);
@@ -807,6 +856,7 @@ static int ksu_selinux_hide_enable()
         pr_err("selinux_hide: init: patch_text context_write err: %d\n", ret);
         goto unhook;
     }
+    WRITE_ONCE(callthru_context_write, (write_op_fn)ksu_callthru_resolve(orig_context_write));
 
     access_write = &selinux_write_op[SEL_ACCESS];
     pr_info("selinux_hide: access_write: 0x%lx [%pSb]\n", (unsigned long)*access_write, *access_write);
@@ -815,6 +865,7 @@ static int ksu_selinux_hide_enable()
         pr_err("selinux_hide: init: patch_text access_write err: %d\n", ret);
         goto unhook;
     }
+    WRITE_ONCE(callthru_access_write, (write_op_fn)ksu_callthru_resolve(orig_access_write));
 
     if (!sel_read_sidtab_hash_stats_slot) {
         struct file_operations *stats_ops = find_kernel_symbol_exact("sel_sidtab_hash_stats_ops");
@@ -845,12 +896,21 @@ static int ksu_selinux_hide_enable()
         pr_err("selinux_hide: init: selinux_setprocattr_hook err: %d\n", ret);
         goto unhook;
     }
+    callthru_setprocattr = static_branch_unlikely(&ksu_rkp_key) ?
+                               (setprocattr_fn)ksu_rkp_get_stub(selinux_setprocattr_hook.original) :
+                               (setprocattr_fn)selinux_setprocattr_hook.original;
 
+    // Without RKP the original is known up front; set it before the hook goes live
+    if (!static_branch_unlikely(&ksu_rkp_key))
+        callthru_inode_setxattr = (inode_setxattr_fn)selinux_inode_setxattr_hook.original;
     ret = ksu_lsm_hook(&selinux_inode_setxattr_hook);
     if (ret) {
         pr_err("selinux_hide: init: selinux_inode_setxattr_hook err: %d\n", ret);
         goto unhook;
     }
+    callthru_inode_setxattr = static_branch_unlikely(&ksu_rkp_key) ?
+                                  (inode_setxattr_fn)ksu_rkp_get_stub(selinux_inode_setxattr_hook.original) :
+                                  (inode_setxattr_fn)selinux_inode_setxattr_hook.original;
 
     return 0;
 
@@ -862,23 +922,29 @@ unhook:
 static void ksu_selinux_hide_unhook()
 {
     int ret;
+
+    // Clear cached stubs before restoring: their slots may be reused by later hooks
+    WRITE_ONCE(callthru_inode_setxattr, NULL);
     ksu_lsm_unhook(&selinux_inode_setxattr_hook);
     // Keep originals for callbacks already dispatched or left installed after a failed restore
-    if (context_write && *context_write == my_write_context) {
+    if (selinux_slot_hooked((void **)context_write, my_write_context)) {
+        WRITE_ONCE(callthru_context_write, NULL);
         ret =
             ksu_patch_text(context_write, &orig_context_write, sizeof(orig_context_write), KSU_PATCH_TEXT_FLUSH_DCACHE);
         if (ret) {
             pr_err("selinux_hide: exit: patch_text context_write err: %d\n", ret);
         }
     }
-    if (access_write && *access_write == my_write_access) {
+    if (selinux_slot_hooked((void **)access_write, my_write_access)) {
+        WRITE_ONCE(callthru_access_write, NULL);
         ret = ksu_patch_text(access_write, &orig_access_write, sizeof(orig_access_write), KSU_PATCH_TEXT_FLUSH_DCACHE);
         if (ret) {
             pr_err("selinux_hide: exit: patch_text access_write err: %d\n", ret);
         }
     }
+    // Under RKP the slot is never rewritten, so it can't tell whether we are hooked
     if (sel_read_sidtab_hash_stats_slot && READ_ONCE(orig_sel_read_sidtab_hash_stats) &&
-        *sel_read_sidtab_hash_stats_slot == my_sel_read_sidtab_hash_stats) {
+        (static_branch_unlikely(&ksu_rkp_key) || *sel_read_sidtab_hash_stats_slot == my_sel_read_sidtab_hash_stats)) {
         sel_read_sidtab_hash_stats_fn orig_read = READ_ONCE(orig_sel_read_sidtab_hash_stats);
 
         ret =
@@ -887,13 +953,15 @@ static void ksu_selinux_hide_unhook()
             pr_err("selinux_hide: exit: patch_text sel_read_sidtab_hash_stats err: %d\n", ret);
         }
     }
-    if (sel_open_handle_status_slot && *sel_open_handle_status_slot == my_sel_open_handle_status) {
+    if (selinux_slot_hooked((void **)sel_open_handle_status_slot, my_sel_open_handle_status)) {
+        WRITE_ONCE(callthru_sel_open_handle_status, NULL);
         ret = ksu_patch_text(sel_open_handle_status_slot, &orig_sel_open_handle_status,
                              sizeof(orig_sel_open_handle_status), KSU_PATCH_TEXT_FLUSH_DCACHE);
         if (ret) {
             pr_err("selinux_hide: exit: patch_text sel_open_handle_status err: %d\n", ret);
         }
     }
+    WRITE_ONCE(callthru_setprocattr, NULL);
     ksu_lsm_unhook(&selinux_setprocattr_hook);
 }
 
@@ -961,7 +1029,7 @@ void ksu_selinux_hide_handle_post_fs_data()
 
 static void hook_selinux_status_open()
 {
-    if (sel_open_handle_status_slot && *sel_open_handle_status_slot == my_sel_open_handle_status)
+    if (selinux_slot_hooked((void **)sel_open_handle_status_slot, my_sel_open_handle_status))
         return;
     if (!sel_open_handle_status_slot) {
         struct file_operations *ops = find_kernel_symbol_exact("sel_handle_status_ops");
@@ -981,7 +1049,10 @@ static void hook_selinux_status_open()
         sel_open_handle_status_slot = NULL;
         if (saved_orig)
             WRITE_ONCE(orig_sel_open_handle_status, NULL);
+        return;
     }
+    WRITE_ONCE(callthru_sel_open_handle_status,
+               (sel_open_handle_status_fn)ksu_callthru_resolve(orig_sel_open_handle_status));
 }
 
 void __init ksu_selinux_hide_init()
